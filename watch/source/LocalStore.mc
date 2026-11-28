@@ -7,6 +7,8 @@ class LocalStore {
     const VERIFICATION_URL = "verificationUrl";
     const TASKS = "tasks";
     const QUEUE = "mutationQueue";
+    const LAST_PROJECT = "lastProject";
+    const PROJECT_TASKS = "projectTasks";
 
     function getRelayToken() {
         return App.Storage.getValue(RELAY_TOKEN);
@@ -58,7 +60,32 @@ class LocalStore {
         App.Storage.setValue(QUEUE, queue);
     }
 
+    // The last opened list (e.g. Dagligvarer). The app opens straight into it on launch.
+    function getLastProject() {
+        var project = App.Storage.getValue(LAST_PROJECT);
+        return project instanceof Dictionary && project["id"] instanceof String ? project : null;
+    }
+
+    function setLastProject(id, name) {
+        App.Storage.setValue(LAST_PROJECT, {"id" => id, "name" => name});
+    }
+
+    // One cached project list, so the last list renders instantly before the first sync.
+    function getProjectTasks(projectId) {
+        var cached = App.Storage.getValue(PROJECT_TASKS);
+        if (cached instanceof Dictionary && cached["id"] instanceof String && projectId instanceof String && projectId.equals(cached["id"]) && cached["tasks"] instanceof Array) {
+            return cached["tasks"];
+        }
+        return [];
+    }
+
+    function setProjectTasks(projectId, tasks) {
+        App.Storage.setValue(PROJECT_TASKS, {"id" => projectId, "tasks" => tasks});
+    }
+
     function unpair() {
+        App.Storage.deleteValue(LAST_PROJECT);
+        App.Storage.deleteValue(PROJECT_TASKS);
         App.Storage.deleteValue(RELAY_TOKEN);
         App.Storage.deleteValue(TASKS);
         App.Storage.deleteValue(QUEUE);

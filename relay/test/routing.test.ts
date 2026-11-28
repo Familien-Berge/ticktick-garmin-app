@@ -3,7 +3,7 @@ import { webcrypto } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { decrypt, encrypt, randomSecret, sha256 } from "../src/crypto";
-import worker, { tasksForInbox, tasksForView, type Env } from "../src/index";
+import worker, { sortProjectTasks, stripEmoji, tasksForInbox, tasksForView, type Env } from "../src/index";
 
 Object.defineProperty(globalThis, "crypto", { value: webcrypto });
 
@@ -546,17 +546,17 @@ test("watch-facing task and project responses are bounded", async (context) => {
 test("task cursor remains stable when an earlier task disappears", async (context) => {
   const db = new FakeD1();
   const { env, relayToken } = await authenticatedEnv(db);
-  let upstream = Array.from({ length: 21 }, (_, index) => ({ id: `task-${index.toString().padStart(2, "0")}`, projectId: "project-1", title: `Task ${index}` }));
+  let upstream = Array.from({ length: 61 }, (_, index) => ({ id: `task-${index.toString().padStart(2, "0")}`, projectId: "project-1", title: `Task ${index}` }));
   context.mock.method(globalThis, "fetch", async () => Response.json({ tasks: upstream }));
   try {
     const headers = { authorization: `Bearer ${relayToken}` };
     const first = await worker.fetch(new Request("https://relay.test/v1/tasks?view=project&projectId=project-1", { headers }), env);
     const firstPage = await first.json() as { data: { tasks: Array<{ id: string }>; cursor: string } };
-    assert.equal(firstPage.data.tasks.length, 20);
+    assert.equal(firstPage.data.tasks.length, 60);
     upstream = upstream.filter((task) => task.id !== "task-00");
     const second = await worker.fetch(new Request(`https://relay.test/v1/tasks?view=project&projectId=project-1&cursor=${firstPage.data.cursor}`, { headers }), env);
     const secondPage = await second.json() as { data: { tasks: Array<{ id: string }> } };
-    assert.deepEqual(secondPage.data.tasks.map((task) => task.id), ["task-20"]);
+    assert.deepEqual(secondPage.data.tasks.map((task) => task.id), ["task-60"]);
   } finally {
     context.mock.restoreAll();
   }
@@ -565,7 +565,7 @@ test("task cursor remains stable when an earlier task disappears", async (contex
 test("a removed task-page anchor returns a distinct stale-cursor response", async (context) => {
   const db = new FakeD1();
   const { env, relayToken } = await authenticatedEnv(db);
-  let upstream = Array.from({ length: 21 }, (_, index) => ({ id: `task-${index.toString().padStart(2, "0")}`, projectId: "project-1", title: `Task ${index}` }));
+  let upstream = Array.from({ length: 61 }, (_, index) => ({ id: `task-${index.toString().padStart(2, "0")}`, projectId: "project-1", title: `Task ${index}` }));
   context.mock.method(globalThis, "fetch", async () => Response.json({ tasks: upstream }));
   try {
     const headers = { authorization: `Bearer ${relayToken}` };
@@ -583,7 +583,7 @@ test("a removed task-page anchor returns a distinct stale-cursor response", asyn
 test("task pagination preserves upstream order across mixed identifier characters", async (context) => {
   const db = new FakeD1();
   const { env, relayToken } = await authenticatedEnv(db);
-  const ids = ["-", "_", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F", "G", "a", "b"];
+  const ids = [...["-", "_", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F", "G", "a", "b"], ...Array.from({ length: 40 }, (_, index) => `z${index}`)];
   context.mock.method(globalThis, "fetch", async () => Response.json({
     tasks: ids.map((id) => ({ id, projectId: "project-1", title: `Task ${id}` })),
   }));
@@ -811,4 +811,58 @@ test("scheduled cleanup enforces pairing, revoked-session, and mutation retentio
     "DELETE FROM pairings WHERE expires_at < ? AND NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.pairing_id = pairings.id)",
   ]);
   assert.equal((calls[2].values[0] as number) - (calls[1].values[0] as number), 0);
+});
+
+test("sectioned projects are ordered by column sortOrder, then task sortOrder, with section names", () => {
+  const columns = [
+    { id: "c-none", name: "Not Sectioned", sortOrder: 0 },
+    { id: "c-veg", name: "🥦 Grønt", sortOrder: -3298534883328 },
+    { id: "c-dairy", name: "🥛 Meieri", sortOrder: -137438953472 },
+    { id: "c-new", name: "Usortert", sortOrder: -4398046511104 },
+  ];
+  const tasks = [
+    { id: "melk", columnId: "c-dairy", sortOrder: 5 },
+    { id: "loose", sortOrder: -1 },
+    { id: "agurk", columnId: "c-veg", sortOrder: 10 },
+    { id: "eple", columnId: "c-veg", sortOrder: -10 },
+    { id: "ukjent", columnId: "c-new", sortOrder: 0 },
+    { id: "gone", columnId: "c-deleted", sortOrder: -99 },
+  ];
+  const sorted = sortProjectTasks(tasks, columns);
+  assert.deepEqual(sorted.map((task) => task.id), ["ukjent", "eple", "agurk", "melk", "gone", "loose"]);
+  assert.deepEqual(sorted.map((task) => task.section), ["Usortert", "🥦 Grønt", "🥦 Grønt", "🥛 Meieri", "Not Sectioned", "Not Sectioned"]);
+});
+
+test("projects without sections keep TickTick's upstream order and get no section", () => {
+  const tasks = [{ id: "b", sortOrder: 2 }, { id: "a", sortOrder: 1 }];
+  assert.deepEqual(sortProjectTasks(tasks, []), tasks);
+  assert.deepEqual(sortProjectTasks(tasks, undefined), tasks);
+});
+
+test("project view returns sorted tasks with section names, and STRIP_EMOJI removes emoji", async (context) => {
+  const db = new FakeD1();
+  const { env, relayToken } = await authenticatedEnv(db);
+  context.mock.method(globalThis, "fetch", async () => Response.json({
+    tasks: [
+      { id: "melk", projectId: "p", title: "Melk 🥛", columnId: "c2", sortOrder: 1 },
+      { id: "eple", projectId: "p", title: "Epler", columnId: "c1", sortOrder: 1 },
+    ],
+    columns: [{ id: "c2", name: "🥛 Meieri", sortOrder: 2 }, { id: "c1", name: "🥦 Grønt", sortOrder: 1 }],
+  }));
+  try {
+    const headers = { authorization: `Bearer ${relayToken}` };
+    const plain = await (await worker.fetch(new Request("https://relay.test/v1/tasks?view=project&projectId=p", { headers }), env)).json() as { data: { tasks: Array<{ id: string; section: string; title: string }> } };
+    assert.deepEqual(plain.data.tasks.map((task) => [task.id, task.section, task.title]), [["eple", "🥦 Grønt", "Epler"], ["melk", "🥛 Meieri", "Melk 🥛"]]);
+    const stripped = await (await worker.fetch(new Request("https://relay.test/v1/tasks?view=project&projectId=p", { headers }), { ...env, STRIP_EMOJI: "true" })).json() as { data: { tasks: Array<{ section: string; title: string }> } };
+    assert.deepEqual(stripped.data.tasks.map((task) => [task.section, task.title]), [["Grønt", "Epler"], ["Meieri", "Melk"]]);
+  } finally {
+    context.mock.restoreAll();
+  }
+});
+
+test("stripEmoji keeps Norwegian letters and removes pictographs, variation selectors and joiners", () => {
+  assert.equal(stripEmoji("❄️ Fryst"), "Fryst");
+  assert.equal(stripEmoji("🥫 Tørrvarer og drikke"), "Tørrvarer og drikke");
+  assert.equal(stripEmoji("👶🏻Fertilitet"), "Fertilitet");
+  assert.equal(stripEmoji("Ærfugl på øya"), "Ærfugl på øya");
 });

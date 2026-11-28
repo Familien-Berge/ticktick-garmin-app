@@ -19,6 +19,20 @@ class PairedTestStore {
     function setTasks(tasks) {
         cachedTasks = tasks;
     }
+
+    function getLastProject() {
+        return null;
+    }
+
+    function setLastProject(id, name) {
+    }
+
+    function getProjectTasks(projectId) {
+        return [];
+    }
+
+    function setProjectTasks(projectId, tasks) {
+    }
 }
 
 class NoopRelay {

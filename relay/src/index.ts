@@ -8,6 +8,8 @@ export interface Env {
   TICKTICK_REDIRECT_URI: string;
   TOKEN_ENCRYPTION_KEY: string;
   PAIRING_VERIFICATION_URL: string;
+  // Optional. "true" removes emoji from list, section and task names for watches without emoji glyphs.
+  STRIP_EMOJI?: string;
   RATE_LIMITER: { limit(input: { key: string }): Promise<{ success: boolean }> };
 }
 
@@ -20,6 +22,9 @@ const POLL_AFTER_SECONDS = 3;
 const USER_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const TICKTICK_API = "https://api.ticktick.com/open/v1";
 const MAX_TASKS = 20;
+// Project lists (e.g. a grocery list) are fetched whole so an idle refresh never truncates what
+// the user has scrolled to. Kept bounded for watch memory.
+const MAX_PROJECT_TASKS = 60;
 const MAX_PROJECTS = 30;
 
 function now(): number { return Math.floor(Date.now() / 1000); }
@@ -236,10 +241,10 @@ function taskList(payload: unknown): Task[] | null {
 
 function normalizeTask(task: Task): Record<string, unknown> {
   const normalized: Record<string, unknown> = {};
-  for (const key of ["id", "projectId", "dueDate", "isAllDay", "isOverdue", "priority", "status", "kind"] as const) {
+  for (const key of ["id", "projectId", "dueDate", "isAllDay", "isOverdue", "priority", "status", "kind", "section"] as const) {
     const value = task[key];
     if (typeof value === "string") {
-      const limit = key === "dueDate" ? 40 : key === "kind" ? 32 : 128;
+      const limit = key === "dueDate" ? 40 : key === "kind" ? 32 : key === "section" ? 60 : 128;
       normalized[key] = value.slice(0, limit);
     }
     else if (typeof value === "number" || typeof value === "boolean") normalized[key] = value;
@@ -248,9 +253,9 @@ function normalizeTask(task: Task): Record<string, unknown> {
   return { ...normalized, title: title.slice(0, 120) };
 }
 
-function normalizeProject(project: Record<string, unknown>): Record<string, unknown> | null {
+function normalizeProject(project: Record<string, unknown>, stripNames = false): Record<string, unknown> | null {
   if (typeof project.id !== "string" || typeof project.name !== "string") return null;
-  const normalized: Record<string, unknown> = { id: project.id.slice(0, 128), name: project.name.slice(0, 80) };
+  const normalized: Record<string, unknown> = { id: project.id.slice(0, 128), name: (stripNames ? stripEmoji(project.name) : project.name).slice(0, 80) };
   for (const key of ["color", "kind", "permission", "viewMode"] as const) {
     const value = project[key];
     if (typeof value === "string") normalized[key] = value.slice(0, key === "color" ? 16 : 32);
@@ -271,7 +276,7 @@ async function projects(request: Request, env: Env): Promise<Response> {
   const payload = await response.json().catch(() => null);
   if (!Array.isArray(payload)) return error("temporarily_unavailable", 502);
   const normalized = payload
-    .map((project) => typeof project === "object" && project !== null ? normalizeProject(project as Record<string, unknown>) : null)
+    .map((project) => typeof project === "object" && project !== null ? normalizeProject(project as Record<string, unknown>, env.STRIP_EMOJI === "true") : null)
     .filter((project): project is Record<string, unknown> & { id: string } => project !== null && project.closed !== true && typeof project.id === "string");
   const cursor = new URL(request.url).searchParams.get("cursor");
   if (cursor !== null && !isIdentifier(cursor)) return error("invalid_request");
@@ -282,19 +287,60 @@ async function projects(request: Request, env: Env): Promise<Response> {
   return json({ projects: projectPage, ...(remaining.length > MAX_PROJECTS ? { cursor: projectPage[projectPage.length - 1].id } : {}) });
 }
 
-function page(tasks: Task[], cursor: string | null): { tasks: Record<string, unknown>[]; cursor?: string; syncedAt: string } | null {
+const EMOJI = /[\p{Extended_Pictographic}\u{1F1E6}-\u{1F1FF}\u{1F3FB}-\u{1F3FF}\uFE0F\u200D\u20E3]/gu;
+
+export function stripEmoji(value: string): string {
+  return value.replace(EMOJI, "").replace(/\s{2,}/g, " ").trim();
+}
+
+function stripTaskEmoji(task: Record<string, unknown>): Record<string, unknown> {
+  const stripped = { ...task };
+  for (const key of ["title", "section"] as const) {
+    if (typeof stripped[key] === "string") stripped[key] = stripEmoji(stripped[key] as string);
+  }
+  return stripped;
+}
+
+function numeric(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+// Reproduces TickTick's own ordering for a sectioned (kanban/list-with-sections) project:
+// sections by column sortOrder, then tasks by their sortOrder inside each section. Every task
+// gets a `section` name so the watch can draw headers. Projects without sections keep
+// TickTick's upstream order untouched.
+export function sortProjectTasks(tasks: Task[], columns: unknown): Task[] {
+  if (!Array.isArray(columns) || columns.length === 0) return tasks;
+  const ordered = columns
+    .map((column, index) => ({ column: column as Record<string, unknown>, index }))
+    .filter(({ column }) => typeof column === "object" && column !== null && typeof column.id === "string" && typeof column.name === "string")
+    .map(({ column, index }) => ({ id: column.id as string, name: column.name as string, sortOrder: numeric(column.sortOrder), index }))
+    .sort((a, b) => a.sortOrder - b.sortOrder || a.index - b.index);
+  if (ordered.length === 0) return tasks;
+  const rank = new Map(ordered.map((column, index) => [column.id, { rank: index, name: column.name }]));
+  // Tasks without a (known) column are what TickTick shows under its default section.
+  const defaultColumn = ordered.find((column) => /^not sectioned$/i.test(column.name));
+  const fallback = defaultColumn ? rank.get(defaultColumn.id)! : { rank: ordered.length, name: "Other" };
+  return tasks
+    .map((task, index) => ({ task, index, column: (typeof task.columnId === "string" ? rank.get(task.columnId) : undefined) ?? fallback }))
+    .sort((a, b) => a.column.rank - b.column.rank || numeric(a.task.sortOrder) - numeric(b.task.sortOrder) || a.index - b.index)
+    .map(({ task, column }) => ({ ...task, section: column.name }));
+}
+
+function page(tasks: Task[], cursor: string | null, limit = MAX_TASKS, removeEmoji = false): { tasks: Record<string, unknown>[]; cursor?: string; syncedAt: string } | null {
   const sorted = tasks
     .map(normalizeTask)
+    .map((task) => removeEmoji ? stripTaskEmoji(task) : task)
     .filter((task): task is Record<string, unknown> & { id: string; projectId: string } =>
       typeof task.id === "string" && isIdentifier(task.id) &&
       typeof task.projectId === "string" && isIdentifier(task.projectId));
   const cursorIndex = cursor === null ? -1 : sorted.findIndex((task) => task.id === cursor);
   if (cursor !== null && cursorIndex < 0) return null;
   const remaining = sorted.slice(cursorIndex + 1);
-  const taskPage = remaining.slice(0, MAX_TASKS);
+  const taskPage = remaining.slice(0, limit);
   return {
     tasks: taskPage,
-    ...(remaining.length > MAX_TASKS ? { cursor: taskPage[taskPage.length - 1].id } : {}),
+    ...(remaining.length > limit ? { cursor: taskPage[taskPage.length - 1].id } : {}),
     syncedAt: isoNow(),
   };
 }
@@ -410,7 +456,13 @@ async function tasks(request: Request, env: Env): Promise<Response> {
   const responsePayload = await response.json().catch(() => null);
   const receivedTasks = taskList(responsePayload);
   if (receivedTasks === null) return error("temporarily_unavailable", 502);
-  const resultPage = page(dateView === null ? receivedTasks : tasksForView(receivedTasks, dateView, utcOffsetMinutes), cursor);
+  const removeEmoji = env.STRIP_EMOJI === "true";
+  if (view === "project") {
+    const columns = typeof responsePayload === "object" && responsePayload !== null && "columns" in responsePayload ? responsePayload.columns : null;
+    const projectPage = page(sortProjectTasks(receivedTasks, columns), cursor, MAX_PROJECT_TASKS, removeEmoji);
+    return projectPage ? json(projectPage) : error("cursor_stale", 409);
+  }
+  const resultPage = page(dateView === null ? receivedTasks : tasksForView(receivedTasks, dateView, utcOffsetMinutes), cursor, MAX_TASKS, removeEmoji);
   return resultPage ? json(resultPage) : error("cursor_stale", 409);
 }
 

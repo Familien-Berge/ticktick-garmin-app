@@ -5,6 +5,14 @@ using Toybox.Communications as Comm;
 using Toybox.Math as Math;
 
 class TaskController {
+    // Shopping-list mode (inside a project): one tap checks an item off, BACK undoes it within
+    // UNDO_MS, and nothing is sent until the undo window closes. While the app is visible the
+    // view ticks once a second; the list is re-fetched after every flushed change and every
+    // IDLE_REFRESH_MS when idle.
+    const UNDO_MS = 3000;
+    const IDLE_REFRESH_MS = 30000;
+    const QUEUE_RETRY_MS = 10000;
+
     var store;
     var relay;
     var queue;
@@ -29,6 +37,16 @@ class TaskController {
     var pendingViewMode;
     var pendingProjectId;
     var pendingAppend;
+    var undoTask;
+    var undoIndex;
+    var undoMutationId;
+    var lastActionMs;
+    var lastSyncMs;
+    var lastFlushMs;
+    var inFlightMutationId;
+    var rowsCache;
+    var rowsSource;
+    var rowsSize;
 
     function initialize() {
         store = new LocalStore();
@@ -54,6 +72,24 @@ class TaskController {
         pendingViewMode = null;
         pendingProjectId = null;
         pendingAppend = false;
+        undoTask = null;
+        undoIndex = 0;
+        undoMutationId = null;
+        lastActionMs = 0;
+        lastSyncMs = 0;
+        lastFlushMs = 0;
+        inFlightMutationId = null;
+        rowsCache = null;
+        rowsSource = null;
+        rowsSize = -1;
+        var lastProject = store.getLastProject();
+        if (lastProject != null && store.getRelayToken() != null) {
+            mode = "project";
+            projectId = lastProject["id"];
+            projectName = lastProject["name"];
+            tasks = store.getProjectTasks(projectId);
+            fixSelection(1);
+        }
     }
 
     function attach(taskView) {
@@ -74,7 +110,202 @@ class TaskController {
         if (mode.equals("lists")) {
             return projects;
         }
+        if (mode.equals("project")) {
+            return projectRows();
+        }
         return mode.equals("account") ? [] : tasks;
+    }
+
+    function isHeader(item) {
+        return item instanceof Dictionary && item["header"] == true;
+    }
+
+    // Tasks arrive from the relay already in TickTick section order with a `section` name.
+    // Section header rows are interleaved for display only; `tasks` stays a plain task list.
+    function projectRows() {
+        if (rowsCache != null && rowsSource == tasks && rowsSize == tasks.size()) {
+            return rowsCache;
+        }
+        var rows = [];
+        var current = null;
+        for (var index = 0; index < tasks.size(); index += 1) {
+            var section = tasks[index]["section"];
+            if (section instanceof String && (current == null || !section.equals(current))) {
+                rows.add({"id" => "h:" + section, "header" => true, "title" => section});
+                current = section;
+            }
+            rows.add(tasks[index]);
+        }
+        rowsCache = rows;
+        rowsSource = tasks;
+        rowsSize = tasks.size();
+        return rows;
+    }
+
+    // Keeps the selection on a task row, stepping in `direction` past section headers.
+    function fixSelection(direction) {
+        var items = activeItems();
+        if (items.size() == 0) {
+            selected = 0;
+            return;
+        }
+        if (selected < 0) {
+            selected = 0;
+        }
+        if (selected >= items.size()) {
+            selected = items.size() - 1;
+        }
+        for (var step = 0; step < items.size(); step += 1) {
+            if (!isHeader(items[selected])) {
+                return;
+            }
+            selected = (selected + direction + items.size()) % items.size();
+        }
+    }
+
+    function selectTaskId(taskId) {
+        if (!(taskId instanceof String)) {
+            return false;
+        }
+        var items = activeItems();
+        for (var index = 0; index < items.size(); index += 1) {
+            var itemId = items[index]["id"];
+            if (!isHeader(items[index]) && itemId instanceof String && itemId.equals(taskId)) {
+                selected = index;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function selectedTaskId() {
+        var items = activeItems();
+        if (selected >= 0 && selected < items.size() && !isHeader(items[selected])) {
+            return items[selected]["id"];
+        }
+        return null;
+    }
+
+    // Items checked off on the watch but not yet confirmed by TickTick stay hidden after a refresh.
+    function withoutPending(incoming) {
+        if (queue.size() == 0) {
+            return incoming;
+        }
+        var visible = [];
+        for (var index = 0; index < incoming.size(); index += 1) {
+            if (!queue.containsTask(incoming[index]["id"])) {
+                visible.add(incoming[index]);
+            }
+        }
+        return visible;
+    }
+
+    function saveProjectCache() {
+        if (mode.equals("project") && projectId instanceof String) {
+            store.setProjectTasks(projectId, tasks);
+        }
+    }
+
+    function undoActive() {
+        return undoTask != null;
+    }
+
+    function clearUndo() {
+        undoTask = null;
+        undoMutationId = null;
+        undoIndex = 0;
+    }
+
+    // One tap: the item leaves the list at once and its completion is queued. It is only sent
+    // after UNDO_MS without another check-off, so BACK can still take it back.
+    function checkOffItem(index) {
+        if (!mode.equals("project") || !isPaired() || reconciliationRequired) {
+            return;
+        }
+        var items = activeItems();
+        if (index < 0 || index >= items.size() || isHeader(items[index])) {
+            return;
+        }
+        var task = items[index];
+        if (!(task["id"] instanceof String)) {
+            return;
+        }
+        var mutationId = createMutationId();
+        if (!queue.enqueueComplete(task, mutationId)) {
+            status = "queue_full";
+            requestUpdate();
+            return;
+        }
+        var taskIndex = tasks.indexOf(task);
+        undoTask = task;
+        undoIndex = taskIndex < 0 ? 0 : taskIndex;
+        undoMutationId = mutationId;
+        lastActionMs = Sys.getTimer();
+        tasks.remove(task);
+        saveProjectCache();
+        selected = index;
+        fixSelection(1);
+        status = "checked";
+        requestUpdate();
+    }
+
+    function undoLast() {
+        if (undoTask == null || !mode.equals("project")) {
+            return false;
+        }
+        var sending = inFlightMutationId instanceof String && inFlightMutationId.equals(undoMutationId);
+        if (!sending && queue.removeById(undoMutationId)) {
+            var restored = [];
+            var position = undoIndex > tasks.size() ? tasks.size() : undoIndex;
+            for (var index = 0; index < tasks.size(); index += 1) {
+                if (index == position) {
+                    restored.add(undoTask);
+                }
+                restored.add(tasks[index]);
+            }
+            if (position == tasks.size()) {
+                restored.add(undoTask);
+            }
+            tasks = restored;
+            saveProjectCache();
+            selectTaskId(undoTask["id"]);
+            status = queue.size() > 0 ? "offline_queue_" + queue.size().format("%d") : "synced";
+        } else {
+            status = "undo_too_late";
+        }
+        clearUndo();
+        requestUpdate();
+        return true;
+    }
+
+    // Called once a second by the view while it is visible.
+    function onTick() {
+        if (!isPaired() || mode.equals("account")) {
+            return;
+        }
+        var nowMs = Sys.getTimer();
+        if (undoTask != null) {
+            if (nowMs - lastActionMs < UNDO_MS) {
+                return;
+            }
+            clearUndo();
+            if (status.equals("checked")) {
+                status = "synced";
+            }
+            requestUpdate();
+        }
+        if (busy || confirmingCompletion || confirmingUnpair) {
+            return;
+        }
+        if (queue.size() > 0 && !reconciliationRequired) {
+            if (lastFlushMs == 0 || nowMs - lastFlushMs >= QUEUE_RETRY_MS || status.equals("synced")) {
+                flushQueue();
+            }
+            return;
+        }
+        if (nowMs - lastSyncMs >= IDLE_REFRESH_MS) {
+            refresh();
+        }
     }
 
     function completionTask() {
@@ -137,6 +368,10 @@ class TaskController {
         // stale response will be discarded and resume the selected project's refresh.
         if (mode.equals("lists") && isPaired() && !reconciliationRequired) {
             openSelectedProject();
+            return;
+        }
+        if (mode.equals("project") && isPaired() && !reconciliationRequired && tasks.size() > 0) {
+            checkOffItem(selected);
             return;
         }
         if (busy) {
@@ -286,6 +521,7 @@ class TaskController {
         if (!isPaired() || busy) {
             return;
         }
+        lastSyncMs = Sys.getTimer();
         disarm();
         if (!reconciliationRequired && queue.size() > 0) {
             flushQueue();
@@ -430,14 +666,25 @@ class TaskController {
                     selected = 0;
                 }
             } else {
-                tasks = incoming;
+                var keepId = selectedTaskId();
+                var keepIndex = selected;
+                tasks = mode.equals("project") ? withoutPending(incoming) : incoming;
                 if (mode.equals("today")) {
                     store.setTasks(incoming);
                 }
+                if (mode.equals("project")) {
+                    saveProjectCache();
+                    if (!selectTaskId(keepId)) {
+                        selected = keepIndex;
+                    }
+                }
             }
             nextCursor = data["cursor"] instanceof String ? data["cursor"] : null;
-            if (selected >= tasks.size()) {
+            if (selected >= activeItems().size()) {
                 selected = 0;
+            }
+            if (mode.equals("project")) {
+                fixSelection(1);
             }
             status = reconciliationRequired ? "reconciled" : "synced";
             resumeQueue = reconciliationRequired && queue.size() > 0;
@@ -466,6 +713,9 @@ class TaskController {
             return;
         }
         selected = (selected + delta + items.size()) % items.size();
+        if (mode.equals("project")) {
+            fixSelection(delta > 0 ? 1 : -1);
+        }
         requestUpdate();
     }
 
@@ -592,9 +842,12 @@ class TaskController {
         mode = "project";
         projectId = project["id"];
         projectName = project["name"];
+        store.setLastProject(projectId, projectName);
+        clearUndo();
         selected = 0;
         nextCursor = null;
-        tasks = [];
+        tasks = store.getProjectTasks(projectId);
+        fixSelection(1);
         status = "switching_view";
         requestUpdate();
         refresh();
@@ -602,6 +855,9 @@ class TaskController {
 
     function goBack() {
         if (disarm()) {
+            return true;
+        }
+        if (undoLast()) {
             return true;
         }
         if (mode.equals("project")) {
@@ -727,6 +983,7 @@ class TaskController {
     }
 
     function finishUnpair() {
+        clearUndo();
         store.unpair();
         tasks = [];
         projects = [];
@@ -742,6 +999,7 @@ class TaskController {
     }
 
     function expireAuthorization() {
+        clearUndo();
         store.unpair();
         tasks = [];
         projects = [];
@@ -806,11 +1064,17 @@ class TaskController {
     }
 
     function flushQueue() {
+        if (undoTask != null) {
+            // The newest check-off is still undoable; onTick flushes once the window closes.
+            return;
+        }
         var mutation = queue.head();
         if (mutation == null) {
             refresh();
             return;
         }
+        lastFlushMs = Sys.getTimer();
+        inFlightMutationId = mutation["mutationId"];
         status = "syncing_change";
         busy = true;
         requestUpdate();
@@ -821,6 +1085,7 @@ class TaskController {
 
     function onQueueMutation(code, response) {
         busy = false;
+        inFlightMutationId = null;
         if (authorizationExpired(response)) {
             expireAuthorization();
             return;

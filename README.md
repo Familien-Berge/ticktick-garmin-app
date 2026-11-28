@@ -1,5 +1,7 @@
 # TickTick Tasks for Garmin
 
+> **Fork:** the `grocery-mode` branch adds TickTick section ordering, a one-tap shopping-list mode with undo, idle refresh and last-list memory. See [FORK.md](FORK.md).
+
 [![Checks](https://github.com/Anneo22/ticktick-garmin-app/actions/workflows/checks.yml/badge.svg)](https://github.com/Anneo22/ticktick-garmin-app/actions/workflows/checks.yml)
 
 TickTick Tasks for Garmin is an independent Connect IQ watch app for browsing and completing TickTick tasks.

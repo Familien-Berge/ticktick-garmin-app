@@ -32,13 +32,16 @@ for (const store of STORES) {
   assert.match(source, new RegExp(`\\bvar ${store};`), `TaskListView must store ${store}`);
 }
 
-const layout = body("layout") + body("layoutRoute");
+// layoutRoute and layoutShopping are the two layout branches of the single layout() pass;
+// each may produce rows at most once.
+const layout = body("layout") + body("layoutRoute") + body("layoutShopping");
 for (const producer of ["rowBounds.add", "nodeBounds.add", "navBounds.add"]) {
   const total = source.split(producer).length - 1;
   const inLayout = layout.split(producer).length - 1;
   assert.equal(total, inLayout, `${producer} may only be called from the layout pass`);
-  assert.equal(total, 1, `${producer} must have exactly one call site`);
+  assert.ok(total <= (producer === "rowBounds.add" ? 2 : 1), `${producer} must have one call site per layout branch`);
 }
+assert.ok(source.split("undoBounds = [").length - 1 === 1 && body("layoutShopping").includes("undoBounds = ["), "the undo target must be laid out in layoutShopping only");
 assert.equal(source.split("actionBounds = actionButtonBounds").length - 1, 1, "the action target must be laid out in exactly one place");
 assert.ok(body("handleAction").includes("actionKind"), "a rendered action must keep its immutable semantic kind");
 
@@ -49,7 +52,7 @@ for (const operator of ["/", "*", "getWidth()", "getHeight()"]) {
 assert.ok(hitTest.includes("contains("), "hit testing must compare against stored bounds");
 
 // The drawing pass must read the stored bounds rather than deriving its own rectangles.
-for (const drawer of ["drawRoute", "drawNavigation", "drawCompactRows", "drawActionButton"]) {
+for (const drawer of ["drawRoute", "drawNavigation", "drawCompactRows", "drawActionButton", "drawShopping"]) {
   const drawn = body(drawer);
   assert.ok(
     /rowBounds|navBounds|actionBounds/.test(drawn),

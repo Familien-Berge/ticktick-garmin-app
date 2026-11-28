@@ -1,5 +1,8 @@
 using Toybox.Graphics as Gfx;
 using Toybox.WatchUi as Ui;
+using Toybox.System as Sys;
+using Toybox.Timer as Timer;
+using Toybox.Math as Math;
 
 // Direction contract (concept seed d39802f1).
 // Route stops, not generic cards: the list is a single vertical spine whose stops are tasks.
@@ -9,6 +12,8 @@ using Toybox.WatchUi as Ui;
 //   separate confirm action completes. A row tap selects; a retap of the selected row does nothing.
 // One geometry: layout() is the only place that computes a rectangle. Drawing and hit testing
 //   both read the stored bounds, so a touch target is always exactly what was painted.
+// Shopping-list mode (a project): sectioned rows fitted to the screen shape, one tap/START
+//   checks an item off, BACK undoes it. Other views keep the route and two-step completion.
 class TaskListView extends Ui.View {
     const CORAL = 0xFD4E5A;
     const KLEIN = 0x5A5CF5;
@@ -38,6 +43,11 @@ class TaskListView extends Ui.View {
     var metaFont;
     var statusFont;
     var navFont;
+    var itemFont;
+    var itemHeight;
+    var undoBounds;
+    var footerTop;
+    var tickTimer;
 
     function initialize(taskController) {
         View.initialize();
@@ -60,12 +70,50 @@ class TaskListView extends Ui.View {
         metaFont = Gfx.FONT_XTINY;
         statusFont = Gfx.FONT_XTINY;
         navFont = Gfx.FONT_XTINY;
+        itemFont = Gfx.FONT_TINY;
+        itemHeight = 0;
+        undoBounds = null;
+        footerTop = 0;
+        tickTimer = null;
     }
 
     function onShow() {
         if (controller.isPaired() && !controller.mode.equals("account")) {
             controller.refresh();
         }
+        if (tickTimer == null) {
+            tickTimer = new Timer.Timer();
+            tickTimer.start(method(:onTick), 1000, true);
+        }
+    }
+
+    function onHide() {
+        if (tickTimer != null) {
+            tickTimer.stop();
+            tickTimer = null;
+        }
+    }
+
+    function onTick() {
+        controller.onTick();
+    }
+
+    function shoppingMode() {
+        return controller.isPaired() && controller.mode.equals("project") && controller.tasks.size() > 0;
+    }
+
+    function isRound() {
+        return Sys.getDeviceSettings().screenShape == Sys.SCREEN_SHAPE_ROUND;
+    }
+
+    // Colour MIP rounds (Fenix 7 etc.) are "compact" by size but can show accents; Instinct-class
+    // monochrome screens keep the plain fallbacks.
+    function richColours(width) {
+        return !isCompactSize(width, width) || (isRound() && width >= 218);
+    }
+
+    function accent(width, rich) {
+        return richColours(width) ? rich : Gfx.COLOR_WHITE;
     }
 
     function modeTitle() {
@@ -189,6 +237,12 @@ class TaskListView extends Ui.View {
         if (status.equals("confirm_complete") || status.equals("confirm_unpair")) {
             return "Confirm action";
         }
+        if (status.equals("checked")) {
+            return "Checked off";
+        }
+        if (status.equals("undo_too_late")) {
+            return "Already sent";
+        }
         return "Needs attention";
     }
 
@@ -249,6 +303,8 @@ class TaskListView extends Ui.View {
         navBounds = [];
         actionBounds = null;
         actionKind = null;
+        undoBounds = null;
+        footerTop = height;
         listTop = 0;
         rowHeight = 0;
         var compact = isCompactSize(width, height);
@@ -264,6 +320,10 @@ class TaskListView extends Ui.View {
         if (controller.mode.equals("account")) {
             var accountAction = controller.reconciliationRequired ? "reconcile" : (controller.confirmingUnpair ? "confirm_unpair" : "arm_unpair");
             setAction(accountAction, width, height - (compact ? 44 : 96), compact);
+            return;
+        }
+        if (shoppingMode()) {
+            layoutShopping(width, height);
             return;
         }
         layoutRoute(width, height, compact);
@@ -348,6 +408,99 @@ class TaskListView extends Ui.View {
         }
     }
 
+    // Sectioned list rows. On round screens each row is narrowed to the circle's chord so text
+    // never runs under the bezel.
+    function layoutShopping(width, height) {
+        var round = isRound();
+        var footerHeight = bodyHeight + (round ? 22 : 6);
+        footerTop = height - footerHeight;
+        rowHeight = itemHeight + 6;
+        visibleRows = (footerTop - listTop) / rowHeight;
+        if (visibleRows < 1) {
+            visibleRows = 1;
+        }
+        var items = controller.activeItems();
+        var start = controller.selected - 1;
+        if (start > items.size() - visibleRows) {
+            start = items.size() - visibleRows;
+        }
+        if (start < 0) {
+            start = 0;
+        }
+        var radius = width / 2;
+        for (var row = 0; row < visibleRows && start + row < items.size(); row += 1) {
+            var index = start + row;
+            var y = listTop + row * rowHeight;
+            var left = 8;
+            var rowWidth = width - 16;
+            if (round) {
+                var topGap = y - height / 2;
+                var bottomGap = y + rowHeight - height / 2;
+                if (topGap < 0) {
+                    topGap = -topGap;
+                }
+                if (bottomGap < 0) {
+                    bottomGap = -bottomGap;
+                }
+                var gap = topGap > bottomGap ? topGap : bottomGap;
+                var half = gap < radius ? Math.sqrt(radius * radius - gap * gap).toNumber() : 0;
+                left = width / 2 - half + 8;
+                rowWidth = half * 2 - 16;
+            }
+            if (rowWidth < width / 3) {
+                left = width / 3;
+                rowWidth = width / 3;
+            }
+            var item = items[index];
+            rowBounds.add([left, y, rowWidth, rowHeight, index, controller.isHeader(item) ? "header" : "task", item["id"]]);
+        }
+        if (controller.undoActive()) {
+            undoBounds = [0, footerTop, width, footerHeight];
+        }
+    }
+
+    function drawShopping(dc) {
+        var width = dc.getWidth();
+        var items = controller.activeItems();
+        for (var row = 0; row < rowBounds.size(); row += 1) {
+            var bounds = rowBounds[row];
+            var index = bounds[4];
+            if (index >= items.size()) {
+                continue;
+            }
+            var item = items[index];
+            if (bounds[5].equals("header")) {
+                var headerY = bounds[1] + bounds[3] - bodyHeight - 4;
+                dc.setColor(accent(width, KLEIN), Gfx.COLOR_TRANSPARENT);
+                dc.drawText(bounds[0], headerY, Gfx.FONT_XTINY, fitText(dc, item["title"], Gfx.FONT_XTINY, bounds[2]), Gfx.TEXT_JUSTIFY_LEFT);
+                dc.setColor(accent(width, HAIRLINE), Gfx.COLOR_TRANSPARENT);
+                dc.drawLine(bounds[0], bounds[1] + bounds[3] - 2, bounds[0] + bounds[2], bounds[1] + bounds[3] - 2);
+                continue;
+            }
+            var selected = index == controller.selected;
+            var centerY = bounds[1] + bounds[3] / 2;
+            var boxX = bounds[0] + 9;
+            dc.setPenWidth(2);
+            dc.setColor(selected ? accent(width, CORAL) : (richColours(width) ? MUTED : Gfx.COLOR_LT_GRAY), Gfx.COLOR_TRANSPARENT);
+            dc.drawCircle(boxX, centerY, 7);
+            if (selected) {
+                dc.fillCircle(boxX, centerY, 3);
+            }
+            dc.setPenWidth(1);
+            dc.setColor(selected ? Gfx.COLOR_WHITE : (richColours(width) ? TEXT : Gfx.COLOR_LT_GRAY), Gfx.COLOR_TRANSPARENT);
+            dc.drawText(bounds[0] + 24, centerY - itemHeight / 2, itemFont, fitText(dc, item["title"], itemFont, bounds[2] - 26), Gfx.TEXT_JUSTIFY_LEFT);
+        }
+        var footer;
+        if (controller.undoActive()) {
+            dc.setColor(accent(width, CORAL), Gfx.COLOR_TRANSPARENT);
+            footer = "BACK: undo " + controller.undoTask["title"];
+        } else {
+            dc.setColor(richColours(width) ? MUTED : Gfx.COLOR_LT_GRAY, Gfx.COLOR_TRANSPARENT);
+            footer = controller.tasks.size().format("%d") + " left";
+        }
+        dc.drawText(width / 2, footerTop + 2, Gfx.FONT_XTINY, fitText(dc, footer, Gfx.FONT_XTINY, width * 2 / 3), Gfx.TEXT_JUSTIFY_CENTER);
+    }
+
     function headerTop(height, compact) {
         if (compact) {
             return 8;
@@ -403,6 +556,19 @@ class TaskListView extends Ui.View {
         if (actionBounds != null) {
             if (contains(actionBounds, x, y)) {
                 handleAction();
+            }
+            return true;
+        }
+        if (shoppingMode()) {
+            if (undoBounds != null && contains(undoBounds, x, y)) {
+                controller.undoLast();
+                return true;
+            }
+            for (var item = 0; item < rowBounds.size(); item += 1) {
+                if (contains(rowBounds[item], x, y) && rowBounds[item][5].equals("task") && itemMatches(rowBounds[item][4], "task", rowBounds[item][6])) {
+                    controller.checkOffItem(rowBounds[item][4]);
+                    return true;
+                }
             }
             return true;
         }
@@ -498,6 +664,8 @@ class TaskListView extends Ui.View {
     function onUpdate(dc) {
         var compact = isCompactSize(dc.getWidth(), dc.getHeight());
         prepareFonts(dc.getWidth(), dc.getHeight());
+        itemFont = isReferenceSize(dc.getWidth(), dc.getHeight()) ? taskFont : Gfx.FONT_TINY;
+        itemHeight = dc.getFontHeight(itemFont);
         layout(dc.getWidth(), dc.getHeight(), dc.getFontHeight(titleFont), dc.getFontHeight(Gfx.FONT_XTINY));
         dc.setColor(color(compact, TEXT, Gfx.COLOR_WHITE), color(compact, SURFACE, Gfx.COLOR_BLACK));
         dc.clear();
@@ -513,6 +681,10 @@ class TaskListView extends Ui.View {
         }
         if (controller.mode.equals("account")) {
             drawAccount(dc, compact);
+            return;
+        }
+        if (shoppingMode()) {
+            drawShopping(dc);
             return;
         }
         if (controller.activeItems().size() == 0) {
