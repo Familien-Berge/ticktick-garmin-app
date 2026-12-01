@@ -16,4 +16,4 @@ period = 60
 [[d1_databases]]
 binding = "DB"
 database_name = "ticktick-garmin"
-database_id = "a4c7167f-25cf-4532-b0ae-7d9512fca5c9"
+database_id = "f6036d5d-78ec-40bf-a67a-0b089522417e"

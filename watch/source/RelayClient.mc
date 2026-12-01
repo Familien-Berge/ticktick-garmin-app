@@ -68,7 +68,7 @@ class RelayRequest {
 }
 
 class RelayClient {
-    const RELAY_URL = "https://ticktick-garmin-relay.garmin-bridge.workers.dev";
+    const RELAY_URL = "https://ticktick-garmin-relay.ticktick-garmin-relay.workers.dev";
     const REQUEST_TIMEOUT_MS = 20000;
 
     var store;

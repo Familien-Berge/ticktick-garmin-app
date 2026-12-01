@@ -7,7 +7,7 @@ project_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 # workers.dev host is a Cloudflare account subdomain, and an account subdomain is a personal
 # identifier. Checking against the allowed value keeps the forbidden one out of the repository
 # without ever writing the forbidden one down.
-allowed_origin="https://ticktick-garmin-relay.garmin-bridge.workers.dev"
+allowed_origin="https://ticktick-garmin-relay.ticktick-garmin-relay.workers.dev"
 allowed_host=${allowed_origin#https://}
 
 if rg -n --hidden \
