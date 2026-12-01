@@ -279,7 +279,7 @@ class TaskController {
     }
 
     // Called once a second by the view while it is visible.
-    function onTick() {
+    function onTick() as Void {
         if (!isPaired() || mode.equals("account")) {
             return;
         }

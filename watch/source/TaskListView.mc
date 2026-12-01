@@ -94,7 +94,7 @@ class TaskListView extends Ui.View {
         }
     }
 
-    function onTick() {
+    function onTick() as Void {
         controller.onTick();
     }
 
