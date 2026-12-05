@@ -138,7 +138,7 @@ class TaskListView extends Ui.View {
         Ui.requestUpdate();
     }
 
-    function onAnimationFrame() {
+    function onAnimationFrame() as Void {
         var running = animationProgress() >= 0;
         Ui.requestUpdate();
         if (!running) {

@@ -717,14 +717,14 @@ function touchGeneratedSelectNeverArmsOrConfirms(logger as Test.Logger) as Boole
     var delegate = new TaskListDelegate(controller, view);
 
     // Tap another row, then the select behaviour the same touch produces.
-    Test.assert(delegate.onTap(new FakeTapEvent(centerOf(boundsForIndex(view.rowBounds, 1)))));
+    Test.assert(delegate.onTap((new FakeTapEvent(centerOf(boundsForIndex(view.rowBounds, 1))) as WatchUi.ClickEvent)));
     Test.assert(delegate.onSelect());
     Test.assertEqual(1, controller.selected);
     Test.assert(!controller.confirmingCompletion);
 
     // Arm with the node, then the trailing select must not confirm the completion.
     view.relayout();
-    Test.assert(delegate.onTap(new FakeTapEvent(centerOf(boundsForIndex(view.nodeBounds, 1)))));
+    Test.assert(delegate.onTap((new FakeTapEvent(centerOf(boundsForIndex(view.nodeBounds, 1))) as WatchUi.ClickEvent)));
     Test.assert(controller.confirmingCompletion);
     Test.assert(delegate.onSelect());
     Test.assert(controller.confirmingCompletion);
@@ -741,7 +741,7 @@ function selectArrivingBeforeItsTapIsUndone(logger as Test.Logger) as Boolean {
     Test.assert(delegate.onSelect());
     Test.assert(controller.confirmingCompletion);
     view.relayout();
-    Test.assert(delegate.onTap(new FakeTapEvent(otherRow)));
+    Test.assert(delegate.onTap((new FakeTapEvent(otherRow) as WatchUi.ClickEvent)));
     Test.assert(!controller.confirmingCompletion);
     Test.assertEqual(1, controller.selected);
     Test.assert(controller.relay.lastAction == null);
@@ -756,16 +756,26 @@ function longDragScrollsSeveralStopsAndHoldsAtTheEnd(logger as Test.Logger) as B
     var x = FENIX_SIZE / 2;
     var startY = view.navBounds[0][1] - 4;
     var step = delegate.dragStepDistance();
-    delegate.onDrag(new FakeDragEvent(0, [x, startY]));
-    delegate.onDrag(new FakeDragEvent(1, [x, startY - step * 3]));
+    delegate.onDrag((new FakeDragEvent(0, [x, startY]) as WatchUi.DragEvent));
+    delegate.onDrag((new FakeDragEvent(1, [x, startY - step * 3]) as WatchUi.DragEvent));
     Test.assertEqual(3, controller.selected);
     // Further travel runs into the end and holds there; one drag never wraps.
-    delegate.onDrag(new FakeDragEvent(2, [x, startY - step * 9]));
+    delegate.onDrag((new FakeDragEvent(2, [x, startY - step * 9]) as WatchUi.DragEvent));
     Test.assertEqual(5, controller.selected);
     Test.assert(controller.heldAtEdge());
     // The swipe the same gesture produces does not add another step.
-    Test.assert(delegate.onSwipe(new FakeSwipeEvent(WatchUi.SWIPE_UP)));
+    Test.assert(delegate.onSwipe((new FakeSwipeEvent(WatchUi.SWIPE_UP) as WatchUi.SwipeEvent)));
     Test.assertEqual(5, controller.selected);
     Test.assert(!controller.confirmingCompletion);
+    return true;
+}
+
+(:test)
+function dragTypeLiteralsMatchTheSdk(logger as Test.Logger) as Boolean {
+    // TaskListDelegate spells the drag types as literals so pre-3.3 targets compile.
+    var delegate = new TaskListDelegate(routeController(3), routeView(routeController(3), FENIX_SIZE));
+    Test.assertEqual(WatchUi.DRAG_TYPE_START as Number, delegate.DRAG_START);
+    Test.assertEqual(1, WatchUi.DRAG_TYPE_CONTINUE as Number);
+    Test.assertEqual(WatchUi.DRAG_TYPE_STOP as Number, delegate.DRAG_STOP);
     return true;
 }
