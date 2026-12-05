@@ -2,7 +2,7 @@
 
 Status: incomplete until this exact release binary passes the physical Fenix 8 interaction check and the reviewer account procedure is ready.
 
-The app requires a TickTick OAuth grant. On first launch, press START to create a pairing code. Open [the public pairing page](https://ticktick-garmin-relay.garmin-bridge.workers.dev/pair), enter the code, approve TickTick access, then press START on the watch again.
+The app requires a TickTick OAuth grant. On first launch, press START to create a pairing code. Open [the public pairing page](https://ticktick-garmin-relay.ticktick-garmin-relay.workers.dev/pair), enter the code, approve TickTick access, then press START on the watch again.
 
 The app requests the Connect IQ Communications permission. It does not request Garmin health, sensor, activity, location, contacts, payment, or background permissions.
 

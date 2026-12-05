@@ -313,7 +313,7 @@ test("public pages identify the product, never a person or a private host", asyn
     assert.doesNotMatch(html, /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/, `${name}: page must expose no email address`);
     assert.doesNotMatch(html, /mailto:/i, `${name}: page must expose no mail route`);
     for (const host of html.match(/[A-Za-z0-9.-]+\.workers\.dev/g) ?? []) {
-      assert.equal(host, "ticktick-garmin-relay.garmin-bridge.workers.dev", `${name}: unexpected relay host ${host}`);
+      assert.equal(host, "ticktick-garmin-relay.ticktick-garmin-relay.workers.dev", `${name}: unexpected relay host ${host}`);
     }
   }
 });
