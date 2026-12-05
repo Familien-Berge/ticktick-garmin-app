@@ -47,6 +47,7 @@ class TaskController {
     var rowsCache;
     var rowsSource;
     var rowsSize;
+    var edgeHold;
 
     function initialize() {
         store = new LocalStore();
@@ -72,6 +73,7 @@ class TaskController {
         pendingViewMode = null;
         pendingProjectId = null;
         pendingAppend = false;
+        edgeHold = 0;
         undoTask = null;
         undoIndex = 0;
         undoMutationId = null;
@@ -703,24 +705,101 @@ class TaskController {
     }
 
     function move(delta) {
+        scroll(delta, true);
+    }
+
+    // Moves the selection one stop at a time. The ends of the list are sticky: the first move
+    // past an end holds there (the view bumps), and only a second, separate move wraps round to
+    // the other end, which the view animates so the wrap is visible. A drag passes
+    // allowWrap = false while it keeps moving, so one continuous gesture can never fly past an end.
+    function scroll(delta, allowWrap) {
         disarm();
         var items = activeItems();
-        if (items.size() == 0) {
+        var count = items.size();
+        if (count == 0 || delta == 0) {
             return;
         }
-        if (!busy && delta > 0 && selected == items.size() - 1 && nextCursor != null) {
+        if (selected >= count) {
+            selected = count - 1;
+        }
+        if (!busy && delta > 0 && selected == count - 1 && nextCursor != null) {
+            edgeHold = 0;
             loadNextPage();
             return;
         }
-        selected = (selected + delta + items.size()) % items.size();
-        if (mode.equals("project")) {
-            fixSelection(delta > 0 ? 1 : -1);
+        var direction = delta > 0 ? 1 : -1;
+        var target = selectableFrom(selected + delta, direction, items);
+        if (target >= 0) {
+            selected = target;
+            edgeHold = 0;
+            requestUpdate();
+            return;
         }
-        requestUpdate();
+        // Section headers are never stops, so the ends are the first and last selectable rows.
+        var edge = direction > 0 ? selectableFrom(count - 1, -1, items) : selectableFrom(0, 1, items);
+        if (edge < 0) {
+            return;
+        }
+        if (selected != edge) {
+            selected = edge;
+            edgeHold = direction;
+            notifyEdge(direction);
+            requestUpdate();
+            return;
+        }
+        var wrapTo = direction > 0 ? selectableFrom(0, 1, items) : selectableFrom(count - 1, -1, items);
+        if (allowWrap && edgeHold == direction && wrapTo != edge) {
+            var from = selected;
+            selected = wrapTo;
+            edgeHold = 0;
+            notifyWrap(from, selected, direction);
+            requestUpdate();
+            return;
+        }
+        if (edgeHold != direction) {
+            edgeHold = direction;
+            notifyEdge(direction);
+            requestUpdate();
+        }
+    }
+
+    // First non-header index from `index` walking in `direction`, or -1 when there is none.
+    function selectableFrom(index, direction, items) {
+        while (index >= 0 && index < items.size()) {
+            if (!isHeader(items[index])) {
+                return index;
+            }
+            index += direction;
+        }
+        return -1;
+    }
+
+    function heldAtEdge() {
+        var items = activeItems();
+        if (edgeHold > 0) {
+            return selected == selectableFrom(items.size() - 1, -1, items);
+        }
+        if (edgeHold < 0) {
+            return selected == selectableFrom(0, 1, items);
+        }
+        return false;
+    }
+
+    function notifyEdge(direction) {
+        if (view != null && (view has :onEdgeReached)) {
+            view.onEdgeReached(direction);
+        }
+    }
+
+    function notifyWrap(from, to, direction) {
+        if (view != null && (view has :onWrapped)) {
+            view.onWrapped(from, to, direction);
+        }
     }
 
     function select(index) {
         disarm();
+        edgeHold = 0;
         var items = activeItems();
         if (index < 0 || index >= items.size()) {
             return;
@@ -763,6 +842,7 @@ class TaskController {
             return;
         }
         var requestActive = busy;
+        edgeHold = 0;
         mode = name;
         projectId = null;
         projectName = null;

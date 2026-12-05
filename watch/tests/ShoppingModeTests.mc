@@ -1,5 +1,6 @@
 import Toybox.Test;
 import Toybox.Lang;
+import Toybox.WatchUi;
 
 // Shopping-list mode: sectioned rows, one-tap check-off, BACK undo, send after the undo window.
 function shoppingController() {
@@ -33,8 +34,15 @@ function sectionHeadersAreInterleavedAndNeverSelected(logger as Test.Logger) as 
     Test.assertEqual(2, controller.selected);
     controller.move(1);
     Test.assertEqual(4, controller.selected);
+    // The last item holds once, then wraps to the first item, never onto a header.
+    controller.move(1);
+    Test.assertEqual(4, controller.selected);
+    Test.assert(controller.heldAtEdge());
     controller.move(1);
     Test.assertEqual(1, controller.selected);
+    controller.move(-1);
+    Test.assertEqual(1, controller.selected);
+    Test.assert(controller.heldAtEdge());
     controller.move(-1);
     Test.assertEqual(4, controller.selected);
     return true;
@@ -96,5 +104,57 @@ function checkedItemIsSentAfterUndoWindow(logger as Test.Logger) as Boolean {
     controller.onTick();
     Test.assert(!controller.undoActive());
     Test.assertEqual("replay", controller.relay.lastAction);
+    return true;
+}
+
+function shoppingView(controller) {
+    var view = new TaskListView(controller);
+    view.itemHeight = 30;
+    view.layout(FENIX_SIZE, FENIX_SIZE, FENIX_TITLE_HEIGHT, FENIX_BODY_HEIGHT);
+    return view;
+}
+
+(:test)
+function groceryTapThenTouchSelectChecksOffOnlyTheTappedItem(logger as Test.Logger) as Boolean {
+    var controller = shoppingController();
+    var view = shoppingView(controller);
+    var delegate = new TaskListDelegate(controller, view);
+    Test.assert(view.shoppingMode());
+    Test.assert(delegate.onTap((new FakeTapEvent(centerOf(boundsForIndex(view.rowBounds, 4))) as WatchUi.ClickEvent)));
+    Test.assert(delegate.onSelect());
+    Test.assertEqual(2, controller.tasks.size());
+    Test.assertEqual("eple", controller.tasks[0]["id"]);
+    Test.assertEqual("agurk", controller.tasks[1]["id"]);
+    Test.assertEqual(1, controller.queue.size());
+    return true;
+}
+
+(:test)
+function grocerySelectBeforeItsTapIsUndone(logger as Test.Logger) as Boolean {
+    var controller = shoppingController();
+    var view = shoppingView(controller);
+    var delegate = new TaskListDelegate(controller, view);
+    var melk = centerOf(boundsForIndex(view.rowBounds, 4));
+    // The touch's select arrives first and checks off the selected item (Epler).
+    Test.assert(delegate.onSelect());
+    Test.assertEqual(2, controller.tasks.size());
+    view.relayout();
+    Test.assert(delegate.onTap((new FakeTapEvent(melk) as WatchUi.ClickEvent)));
+    Test.assertEqual(2, controller.tasks.size());
+    Test.assertEqual("eple", controller.tasks[0]["id"]);
+    Test.assertEqual("agurk", controller.tasks[1]["id"]);
+    Test.assertEqual(1, controller.queue.size());
+    Test.assert(controller.undoActive());
+    Test.assertEqual("melk", controller.undoTask["id"]);
+    return true;
+}
+
+(:test)
+function groceryFooterShowsTheEndHint(logger as Test.Logger) as Boolean {
+    var controller = shoppingController();
+    controller.selected = 4;
+    controller.move(1);
+    var view = shoppingView(controller);
+    Test.assertEqual("End - next wraps to top", view.edgeHint());
     return true;
 }

@@ -1,5 +1,6 @@
 import Toybox.Test;
 import Toybox.Lang;
+import Toybox.WatchUi;
 
 // Regression cover for the direction contract in TaskListView (concept seed d39802f1):
 // route stops, isolated navigation, deliberate two-step completion, one geometry.
@@ -623,9 +624,148 @@ function todayBackwardScrollRevealsOverdueTailWithoutAnotherTab(logger as Test.L
     var view = routeView(controller, FENIX_SIZE);
     Test.assertEqual(3, view.navBounds.size());
     Test.assertEqual("Overdue  08-09", view.dueLabel(controller.tasks[1]));
+    // The first scroll back holds at the top; the next one wraps round to the overdue tail.
+    controller.move(-1);
+    Test.assertEqual(0, controller.selected);
+    Test.assert(controller.heldAtEdge());
     controller.move(-1);
     Test.assertEqual(1, controller.selected);
     Test.assertEqual("today", controller.mode);
     Test.assert(controller.tasks[controller.selected]["isOverdue"] == true);
+    return true;
+}
+
+class FakeTapEvent {
+    var point;
+
+    function initialize(coordinates) {
+        point = coordinates;
+    }
+
+    function getCoordinates() {
+        return point;
+    }
+}
+
+class FakeDragEvent {
+    var point;
+    var kind;
+
+    function initialize(dragType, coordinates) {
+        kind = dragType;
+        point = coordinates;
+    }
+
+    function getType() {
+        return kind;
+    }
+
+    function getCoordinates() {
+        return point;
+    }
+}
+
+class FakeSwipeEvent {
+    var direction;
+
+    function initialize(swipeDirection) {
+        direction = swipeDirection;
+    }
+
+    function getDirection() {
+        return direction;
+    }
+}
+
+(:test)
+function scrollHoldsAtTheEndBeforeWrapping(logger as Test.Logger) as Boolean {
+    var controller = routeController(3);
+    controller.move(1);
+    controller.move(1);
+    Test.assertEqual(2, controller.selected);
+    Test.assert(!controller.heldAtEdge());
+    controller.move(1);
+    Test.assertEqual(2, controller.selected);
+    Test.assert(controller.heldAtEdge());
+    var view = routeView(controller, FENIX_SIZE);
+    Test.assertEqual("End - next wraps to top", view.edgeHint());
+    controller.move(1);
+    Test.assertEqual(0, controller.selected);
+    Test.assert(!controller.heldAtEdge());
+    return true;
+}
+
+(:test)
+function reversingAtTheEndClearsTheHold(logger as Test.Logger) as Boolean {
+    var controller = routeController(3);
+    controller.selected = 2;
+    controller.move(1);
+    Test.assert(controller.heldAtEdge());
+    controller.move(-1);
+    Test.assertEqual(1, controller.selected);
+    controller.move(1);
+    controller.move(1);
+    Test.assertEqual(2, controller.selected);
+    Test.assert(controller.heldAtEdge());
+    return true;
+}
+
+(:test)
+function touchGeneratedSelectNeverArmsOrConfirms(logger as Test.Logger) as Boolean {
+    var controller = routeController(3);
+    var view = routeView(controller, FENIX_SIZE);
+    var delegate = new TaskListDelegate(controller, view);
+
+    // Tap another row, then the select behaviour the same touch produces.
+    Test.assert(delegate.onTap(new FakeTapEvent(centerOf(boundsForIndex(view.rowBounds, 1)))));
+    Test.assert(delegate.onSelect());
+    Test.assertEqual(1, controller.selected);
+    Test.assert(!controller.confirmingCompletion);
+
+    // Arm with the node, then the trailing select must not confirm the completion.
+    view.relayout();
+    Test.assert(delegate.onTap(new FakeTapEvent(centerOf(boundsForIndex(view.nodeBounds, 1)))));
+    Test.assert(controller.confirmingCompletion);
+    Test.assert(delegate.onSelect());
+    Test.assert(controller.confirmingCompletion);
+    Test.assert(controller.relay.lastAction == null);
+    return true;
+}
+
+(:test)
+function selectArrivingBeforeItsTapIsUndone(logger as Test.Logger) as Boolean {
+    var controller = routeController(3);
+    var view = routeView(controller, FENIX_SIZE);
+    var delegate = new TaskListDelegate(controller, view);
+    var otherRow = centerOf(boundsForIndex(view.rowBounds, 1));
+    Test.assert(delegate.onSelect());
+    Test.assert(controller.confirmingCompletion);
+    view.relayout();
+    Test.assert(delegate.onTap(new FakeTapEvent(otherRow)));
+    Test.assert(!controller.confirmingCompletion);
+    Test.assertEqual(1, controller.selected);
+    Test.assert(controller.relay.lastAction == null);
+    return true;
+}
+
+(:test)
+function longDragScrollsSeveralStopsAndHoldsAtTheEnd(logger as Test.Logger) as Boolean {
+    var controller = routeController(6);
+    var view = routeView(controller, FENIX_SIZE);
+    var delegate = new TaskListDelegate(controller, view);
+    var x = FENIX_SIZE / 2;
+    var startY = view.navBounds[0][1] - 4;
+    var step = delegate.dragStepDistance();
+    delegate.onDrag(new FakeDragEvent(0, [x, startY]));
+    delegate.onDrag(new FakeDragEvent(1, [x, startY - step * 3]));
+    Test.assertEqual(3, controller.selected);
+    // Further travel runs into the end and holds there; one drag never wraps.
+    delegate.onDrag(new FakeDragEvent(2, [x, startY - step * 9]));
+    Test.assertEqual(5, controller.selected);
+    Test.assert(controller.heldAtEdge());
+    // The swipe the same gesture produces does not add another step.
+    Test.assert(delegate.onSwipe(new FakeSwipeEvent(WatchUi.SWIPE_UP)));
+    Test.assertEqual(5, controller.selected);
+    Test.assert(!controller.confirmingCompletion);
     return true;
 }

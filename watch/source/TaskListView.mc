@@ -1,4 +1,7 @@
 using Toybox.Graphics as Gfx;
+using Toybox.Math as Math;
+using Toybox.System as Sys;
+using Toybox.Timer as Timer;
 using Toybox.WatchUi as Ui;
 using Toybox.System as Sys;
 using Toybox.Timer as Timer;
@@ -10,6 +13,8 @@ using Toybox.Math as Math;
 //   and can never overlap a stop, so a navigation tap can never touch a task.
 // Deliberate two-step completion: only the selected stop's completion node arms, and only a
 //   separate confirm action completes. A row tap selects; a retap of the selected row does nothing.
+// Visible ends: the first scroll past an end holds there with a small bump and an end mark;
+//   the next scroll wraps, and the list sweeps all the way round so the jump is never silent.
 // One geometry: layout() is the only place that computes a rectangle. Drawing and hit testing
 //   both read the stored bounds, so a touch target is always exactly what was painted.
 // Shopping-list mode (a project): sectioned rows fitted to the screen shape, one tap/START
@@ -23,6 +28,10 @@ class TaskListView extends Ui.View {
     const MUTED = 0xA0A0A0;
     const HAIRLINE = 0x333333;
     const VISIBLE = 3;
+    const WRAP_MS = 520;
+    const BUMP_MS = 260;
+    const BUMP_PX = 14;
+    const FRAME_MS = 50;
 
     var controller;
     var screenWidth;
@@ -48,6 +57,12 @@ class TaskListView extends Ui.View {
     var undoBounds;
     var footerTop;
     var tickTimer;
+    var animKind;
+    var animStart;
+    var animDuration;
+    var animFromTop;
+    var animDirection;
+    var animTimer;
 
     function initialize(taskController) {
         View.initialize();
@@ -75,6 +90,92 @@ class TaskListView extends Ui.View {
         undoBounds = null;
         footerTop = 0;
         tickTimer = null;
+        animKind = null;
+        animStart = 0;
+        animDuration = 0;
+        animFromTop = 0.0;
+        animDirection = 0;
+        animTimer = null;
+    }
+
+    // First visible index for a selection: the selected stop sits second from the top where it can.
+    function windowTopFor(selectedIndex, count) {
+        var start = selectedIndex - 1;
+        if (start > count - visibleRows) {
+            start = count - visibleRows;
+        }
+        if (start < 0) {
+            start = 0;
+        }
+        return start;
+    }
+
+    // Called by the controller when a scroll wraps round. The list sweeps from where it was to
+    // the other end instead of jumping there.
+    function onWrapped(fromIndex, toIndex, direction) {
+        var count = controller.activeItems().size();
+        animFromTop = windowTopFor(fromIndex, count).toFloat();
+        startAnimation("wrap", WRAP_MS, direction);
+    }
+
+    // Called by the controller when a scroll is held at an end: a short overscroll bump.
+    function onEdgeReached(direction) {
+        if (animKind != null && animKind.equals("wrap")) {
+            return;
+        }
+        startAnimation("bump", BUMP_MS, direction);
+    }
+
+    function startAnimation(kind, duration, direction) {
+        animKind = kind;
+        animStart = Sys.getTimer();
+        animDuration = duration;
+        animDirection = direction;
+        if (animTimer == null) {
+            animTimer = new Timer.Timer();
+            animTimer.start(method(:onAnimationFrame), FRAME_MS, true);
+        }
+        Ui.requestUpdate();
+    }
+
+    function onAnimationFrame() {
+        var running = animationProgress() >= 0;
+        Ui.requestUpdate();
+        if (!running) {
+            stopAnimationTimer();
+        }
+    }
+
+    function stopAnimationTimer() {
+        if (animTimer != null) {
+            animTimer.stop();
+            animTimer = null;
+        }
+    }
+
+    function isAnimating() {
+        return animationProgress() >= 0;
+    }
+
+    // 0.0 .. 1.0 while an animation runs, -1.0 when none does.
+    function animationProgress() {
+        if (animKind == null) {
+            return -1.0;
+        }
+        var elapsed = Sys.getTimer() - animStart;
+        if (elapsed >= animDuration || elapsed < 0) {
+            animKind = null;
+            return -1.0;
+        }
+        return elapsed.toFloat() / animDuration;
+    }
+
+    // Re-run the geometry pass with the last known screen metrics, so a hit test can never use
+    // bounds from a screen that the controller has already left.
+    function relayout() {
+        if (screenWidth > 0 && screenHeight > 0) {
+            layout(screenWidth, screenHeight, titleHeight, bodyHeight);
+        }
     }
 
     function onShow() {
@@ -92,6 +193,8 @@ class TaskListView extends Ui.View {
             tickTimer.stop();
             tickTimer = null;
         }
+        stopAnimationTimer();
+        animKind = null;
     }
 
     function onTick() as Void {
@@ -246,6 +349,14 @@ class TaskListView extends Ui.View {
         return "Needs attention";
     }
 
+    // While a scroll is held at an end, the status line says what the next scroll will do.
+    function edgeHint() {
+        if (controller.confirmingCompletion || controller.mode.equals("account") || !controller.heldAtEdge()) {
+            return null;
+        }
+        return controller.edgeHold > 0 ? "End - next wraps to top" : "Top - next wraps to end";
+    }
+
     function statusColor(compact) {
         var status = controller.status;
         if (status.equals("synced") || status.equals("paired") || status.equals("reconciled") || status.equals("pair_pending")) {
@@ -361,16 +472,26 @@ class TaskListView extends Ui.View {
         var left = compact ? 6 : nodeCenter + nodeSize / 2 + (spacious ? 10 : 8);
         var right = compact ? width - 6 : (spacious ? width * 5 / 6 : width - width / 9);
         var items = controller.activeItems();
-        var start = controller.selected - 1;
-        if (start > items.size() - visibleRows) {
-            start = items.size() - visibleRows;
+        var count = items.size();
+        // The window position is in rows and may be fractional while a wrap sweeps the list.
+        var top = windowTopFor(controller.selected, count).toFloat();
+        var shift = 0;
+        var progress = animationProgress();
+        if (progress >= 0 && animKind.equals("wrap")) {
+            var remaining = 1.0 - progress;
+            var eased = 1.0 - remaining * remaining * remaining;
+            top = animFromTop + (top - animFromTop) * eased;
+        } else if (progress >= 0) {
+            shift = (-animDirection * BUMP_PX * Math.sin(Math.PI * progress)).toNumber();
         }
-        if (start < 0) {
-            start = 0;
+        if (top < 0) {
+            top = 0.0;
         }
-        for (var row = 0; row < visibleRows && start + row < items.size(); row += 1) {
+        var start = top.toNumber();
+        var partial = (top - start) > 0.01 || shift != 0;
+        for (var row = 0; row < visibleRows + (partial ? 1 : 0) && start + row < count; row += 1) {
             var index = start + row;
-            var y = listTop + row * rowHeight;
+            var y = listTop + ((index - top) * rowHeight).toNumber() + shift;
             var itemKind = controller.mode.equals("lists") ? "list" : "task";
             var itemId = items[index]["id"];
             rowBounds.add([left, y, right - left, rowHeight, index, itemKind, itemId]);
@@ -494,6 +615,10 @@ class TaskListView extends Ui.View {
         if (controller.undoActive()) {
             dc.setColor(accent(width, CORAL), Gfx.COLOR_TRANSPARENT);
             footer = "BACK: undo " + controller.undoTask["title"];
+        } else if (edgeHint() != null) {
+            // The first scroll past an end holds there; say so, since the next one wraps.
+            dc.setColor(accent(width, CORAL), Gfx.COLOR_TRANSPARENT);
+            footer = edgeHint();
         } else {
             dc.setColor(richColours(width) ? MUTED : Gfx.COLOR_LT_GRAY, Gfx.COLOR_TRANSPARENT);
             footer = controller.tasks.size().format("%d") + " left";
@@ -570,6 +695,10 @@ class TaskListView extends Ui.View {
                     return true;
                 }
             }
+            return true;
+        }
+        // While the list is moving, no stop is where it was painted, so a stop tap does nothing.
+        if (isAnimating()) {
             return true;
         }
         // The completion node is the only tap that can arm, and only on the already selected stop.
@@ -716,7 +845,10 @@ class TaskListView extends Ui.View {
         dc.drawText(width / 2, top, titleFont, fitText(dc, modeTitle(), titleFont, width - (compact ? 46 : width / 4)), Gfx.TEXT_JUSTIFY_CENTER);
 
         var statusY = spacious ? 96 : top + titleHeight + (compact ? 1 : 2);
-        var statusText = statusLabel();
+        var statusText = edgeHint();
+        if (statusText == null) {
+            statusText = statusLabel();
+        }
         var fitted = fitText(dc, statusText, statusFont, width - (compact ? 24 : width / 4));
         dc.setColor(statusColor(compact), Gfx.COLOR_TRANSPARENT);
         if (!compact) {
@@ -737,7 +869,30 @@ class TaskListView extends Ui.View {
     }
 
     // A route, not a stack of cards: one spine, one stop per task, the selected action lit.
+    function clipToList(dc) {
+        if (dc has :setClip) {
+            dc.setClip(0, listTop, screenWidth, visibleRows * rowHeight);
+        }
+    }
+
+    function clearListClip(dc) {
+        if (dc has :clearClip) {
+            dc.clearClip();
+        }
+    }
+
+    // A short bar across the spine where the route ends, shown while a scroll is held at an end.
+    function drawEndMark(dc, centerY) {
+        var spineX = nodeBounds[0][0] + nodeBounds[0][2] / 2;
+        var y = controller.edgeHold > 0 ? centerY + 19 : centerY - 19;
+        dc.setColor(CORAL, Gfx.COLOR_TRANSPARENT);
+        dc.setPenWidth(3);
+        dc.drawLine(spineX - 9, y, spineX + 9, y);
+        dc.setPenWidth(2);
+    }
+
     function drawRoute(dc) {
+        clipToList(dc);
         var items = controller.activeItems();
         var isLists = controller.mode.equals("lists");
         var spineX = nodeBounds[0][0] + nodeBounds[0][2] / 2;
@@ -782,6 +937,10 @@ class TaskListView extends Ui.View {
                 }
             }
 
+            if (selected && controller.heldAtEdge() && !isAnimating()) {
+                drawEndMark(dc, centerY);
+            }
+
             var label = isLists ? item["name"] : item["title"];
             var due = isLists ? null : dueLabel(item);
             var textX = bounds[0];
@@ -794,6 +953,7 @@ class TaskListView extends Ui.View {
                 dc.drawText(textX, textY + taskHeight + 1, metaFont, fitText(dc, due, metaFont, textWidth), Gfx.TEXT_JUSTIFY_LEFT);
             }
         }
+        clearListClip(dc);
         dc.setPenWidth(1);
     }
 
@@ -864,6 +1024,7 @@ class TaskListView extends Ui.View {
 
     function drawCompactRows(dc) {
         var items = controller.activeItems();
+        clipToList(dc);
         for (var row = 0; row < rowBounds.size(); row += 1) {
             var bounds = rowBounds[row];
             var index = bounds[4];
@@ -872,6 +1033,7 @@ class TaskListView extends Ui.View {
             dc.setColor(index == controller.selected ? Gfx.COLOR_WHITE : Gfx.COLOR_LT_GRAY, Gfx.COLOR_TRANSPARENT);
             dc.drawText(bounds[0], bounds[1], Gfx.FONT_XTINY, (index == controller.selected ? "> " : "  ") + fitText(dc, label, Gfx.FONT_XTINY, bounds[2] - 12), Gfx.TEXT_JUSTIFY_LEFT);
         }
+        clearListClip(dc);
         drawCompactNavigation(dc);
     }
 
