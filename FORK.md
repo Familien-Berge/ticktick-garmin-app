@@ -31,4 +31,4 @@ This fork of [Anneo22/ticktick-garmin-app](https://github.com/Anneo22/ticktick-g
 
 ## Status
 
-The relay changes are covered by tests (`npm --prefix relay test`, 45 passing). The watch changes and `watch/tests/ShoppingModeTests.mc` haven't been compiled yet: the Garmin SDK wasn't available where this was written. Run `monkeyc` and the simulator tests before sideloading.
+The relay changes are covered by tests (`npm --prefix relay test`, 45 passing). The watch builds for fenix7 and the Connect IQ unit tests pass on the Fenix 8 simulator (89, including `watch/tests/ShoppingModeTests.mc`). Tap/select ordering and drag scrolling still need checking on a real watch.
